@@ -1,7 +1,7 @@
 import dns from "node:dns";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import { v2 as cloudinary } from "cloudinary";
 import express from "express";
 import cors from "cors";
@@ -26,6 +26,14 @@ const COLLECTION_NAME = "foundItems";
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const MAX_MATCH_IMAGES = 20;
+const RECOVERY_STATUSES = [
+  "With Finder",
+  "Submitted to Staff Room",
+  "Submitted to Security Office",
+  "Submitted to Reception",
+  "Other Location",
+];
+const DEFAULT_RECOVERY_STATUS = "With Finder";
 
 let foundItemsCollection = null;
 
@@ -104,6 +112,16 @@ function parseAndValidateImage(imageData, mimeType) {
   };
 }
 
+function resolveRecoveryStatus(doc) {
+  if (typeof doc?.recoveryStatus === "string" && RECOVERY_STATUSES.includes(doc.recoveryStatus)) {
+    return doc.recoveryStatus;
+  }
+  if (typeof doc?.status === "string" && RECOVERY_STATUSES.includes(doc.status)) {
+    return doc.status;
+  }
+  return DEFAULT_RECOVERY_STATUS;
+}
+
 function formatFoundItem(doc) {
   return {
     id: doc._id.toString(),
@@ -113,9 +131,13 @@ function formatFoundItem(doc) {
     location: doc.location || "",
     date: doc.date || "",
     status: doc.status || "Found",
+    recoveryStatus: resolveRecoveryStatus(doc),
+    recoveryLocation: typeof doc.recoveryLocation === "string" ? doc.recoveryLocation : "",
+    finderName: typeof doc.finderName === "string" ? doc.finderName : "",
     imageUrl: doc.imageUrl || "",
     cloudinaryPublicId: doc.cloudinaryPublicId || "",
     createdAt: doc.createdAt || null,
+    lastUpdated: doc.lastUpdated || doc.createdAt || null,
   };
 }
 
@@ -217,7 +239,20 @@ app.post("/api/items", requireDatabase, async (req, res) => {
   let uploadedPublicId = null;
 
   try {
-    const { name, category, description, location, date, status, imageData, mimeType } = req.body || {};
+    const {
+      name,
+      category,
+      description,
+      location,
+      date,
+      status,
+      recoveryStatus,
+      recoveryLocation,
+      finderName,
+      finderContact,
+      imageData,
+      mimeType,
+    } = req.body || {};
 
     const trimmedName = typeof name === "string" ? name.trim() : "";
     const trimmedCategory = typeof category === "string" ? category.trim() : "";
@@ -225,11 +260,55 @@ app.post("/api/items", requireDatabase, async (req, res) => {
     const trimmedLocation = typeof location === "string" ? location.trim() : "";
     const trimmedDate = typeof date === "string" ? date.trim() : "";
     const trimmedStatus = typeof status === "string" && status.trim() ? status.trim() : "Found";
+    const rawRecoveryStatus =
+      typeof recoveryStatus === "string" && recoveryStatus.trim()
+        ? recoveryStatus.trim()
+        : DEFAULT_RECOVERY_STATUS;
+    const trimmedRecoveryLocation =
+      typeof recoveryLocation === "string" ? recoveryLocation.trim() : "";
+    const trimmedFinderName = typeof finderName === "string" ? finderName.trim() : "";
+    const trimmedFinderContact = typeof finderContact === "string" ? finderContact.trim() : "";
 
-    if (!trimmedName || !trimmedCategory || !trimmedDescription || !trimmedLocation || !trimmedDate) {
+    if (
+      !trimmedName ||
+      !trimmedCategory ||
+      !trimmedDescription ||
+      !trimmedLocation ||
+      !trimmedDate ||
+      !trimmedFinderName
+    ) {
       return res.status(400).json({
         success: false,
-        error: "Please fill in item name, category, description, found location, and date.",
+        error:
+          "Please fill in item name, category, description, found location, date, and finder name.",
+      });
+    }
+
+    if (trimmedFinderName.length > 100) {
+      return res.status(400).json({
+        success: false,
+        error: "Finder name must be 100 characters or fewer.",
+      });
+    }
+
+    if (trimmedFinderContact.length > 40) {
+      return res.status(400).json({
+        success: false,
+        error: "Finder contact number must be 40 characters or fewer.",
+      });
+    }
+
+    if (!RECOVERY_STATUSES.includes(rawRecoveryStatus)) {
+      return res.status(400).json({
+        success: false,
+        error: "Please select a valid recovery status.",
+      });
+    }
+
+    if (trimmedRecoveryLocation.length > 150) {
+      return res.status(400).json({
+        success: false,
+        error: "Recovery location / room number must be 150 characters or fewer.",
       });
     }
 
@@ -252,6 +331,7 @@ app.post("/api/items", requireDatabase, async (req, res) => {
     }
 
     uploadedPublicId = uploadResult.public_id;
+    const now = new Date();
 
     const newRecord = {
       name: trimmedName,
@@ -260,9 +340,14 @@ app.post("/api/items", requireDatabase, async (req, res) => {
       location: trimmedLocation,
       date: trimmedDate,
       status: trimmedStatus,
+      recoveryStatus: rawRecoveryStatus,
+      recoveryLocation: trimmedRecoveryLocation,
+      finderName: trimmedFinderName,
+      finderContact: trimmedFinderContact,
       imageUrl: uploadResult.secure_url,
       cloudinaryPublicId: uploadResult.public_id,
-      createdAt: new Date(),
+      createdAt: now,
+      lastUpdated: now,
     };
 
     const insertResult = await foundItemsCollection.insertOne(newRecord);
@@ -293,6 +378,86 @@ app.post("/api/items", requireDatabase, async (req, res) => {
         statusCode === 400
           ? error.message
           : "Failed to save found item. Please check your configuration and try again.",
+    });
+  }
+});
+
+// Update an item's recovery status and optional location/room number
+app.patch("/api/items/:id/status", requireDatabase, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid item ID.",
+      });
+    }
+
+    const { recoveryStatus, recoveryLocation } = req.body || {};
+    const nextStatus = typeof recoveryStatus === "string" ? recoveryStatus.trim() : "";
+    const nextLocation = typeof recoveryLocation === "string" ? recoveryLocation.trim() : "";
+
+    if (!RECOVERY_STATUSES.includes(nextStatus)) {
+      return res.status(400).json({
+        success: false,
+        error: "Please select a valid recovery status.",
+      });
+    }
+
+    if (nextLocation.length > 150) {
+      return res.status(400).json({
+        success: false,
+        error: "Location / room number must be 150 characters or fewer.",
+      });
+    }
+
+    const objectId = new ObjectId(id);
+    const existingDoc = await foundItemsCollection.findOne({ _id: objectId });
+
+    if (!existingDoc) {
+      return res.status(404).json({
+        success: false,
+        error: "Found item not found.",
+      });
+    }
+
+    const currentStatus = resolveRecoveryStatus(existingDoc);
+    const currentLocation =
+      typeof existingDoc.recoveryLocation === "string" ? existingDoc.recoveryLocation : "";
+    const hasChanged = currentStatus !== nextStatus || currentLocation !== nextLocation;
+    const updatedTimestamp =
+      hasChanged || !existingDoc.lastUpdated ? new Date() : existingDoc.lastUpdated;
+
+    await foundItemsCollection.updateOne(
+      { _id: objectId },
+      {
+        $set: {
+          recoveryStatus: nextStatus,
+          recoveryLocation: nextLocation,
+          lastUpdated: updatedTimestamp,
+        },
+      }
+    );
+
+    const updatedItem = formatFoundItem({
+      ...existingDoc,
+      recoveryStatus: nextStatus,
+      recoveryLocation: nextLocation,
+      lastUpdated: updatedTimestamp,
+    });
+
+    res.json({
+      success: true,
+      item: updatedItem,
+      message: hasChanged
+        ? "Recovery status updated successfully."
+        : "No changes detected; recovery status is up to date.",
+    });
+  } catch (error) {
+    console.error("Update Status Error:", error);
+    res.status(500).json({
+      success: false,
+      error: "Failed to update recovery status. Please try again.",
     });
   }
 });
@@ -355,6 +520,8 @@ app.post("/api/match", requireDatabase, async (req, res) => {
       location: item.location,
       date: item.date,
       status: item.status,
+      recoveryStatus: item.recoveryStatus,
+      recoveryLocation: item.recoveryLocation,
       hasPhotoAttached: imageByItemId.has(item.id),
     }));
 

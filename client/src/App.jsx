@@ -15,9 +15,27 @@ const CATEGORIES = [
   "Accessories",
   "Other",
 ];
+const RECOVERY_STATUSES = [
+  "With Finder",
+  "Submitted to Staff Room",
+  "Submitted to Security Office",
+  "Submitted to Reception",
+  "Other Location",
+];
+const DEFAULT_RECOVERY_STATUS = "With Finder";
 
 function getTodayDateString() {
   return new Date().toISOString().split("T")[0];
+}
+
+function formatTimestamp(value) {
+  if (!value) return "Not recorded";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "Not recorded";
+  return parsed.toLocaleString([], {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
 }
 
 function readImageFile(file) {
@@ -83,11 +101,22 @@ function App() {
   const [foundDescription, setFoundDescription] = useState("");
   const [foundLocation, setFoundLocation] = useState("");
   const [foundDate, setFoundDate] = useState(getTodayDateString);
+  const [foundRecoveryStatus, setFoundRecoveryStatus] = useState(DEFAULT_RECOVERY_STATUS);
+  const [foundRecoveryLocation, setFoundRecoveryLocation] = useState("");
+  const [finderName, setFinderName] = useState("");
+  const [finderContact, setFinderContact] = useState("");
   const [foundImage, setFoundImage] = useState(null);
   const [foundPreview, setFoundPreview] = useState("");
   const [reportLoading, setReportLoading] = useState(false);
   const [reportSuccess, setReportSuccess] = useState("");
   const [reportError, setReportError] = useState("");
+
+  // Modal recovery status edit state
+  const [editRecoveryStatus, setEditRecoveryStatus] = useState(DEFAULT_RECOVERY_STATUS);
+  const [editRecoveryLocation, setEditRecoveryLocation] = useState("");
+  const [updateLoading, setUpdateLoading] = useState(false);
+  const [updateSuccess, setUpdateSuccess] = useState("");
+  const [updateError, setUpdateError] = useState("");
 
   const fetchItems = useCallback(async () => {
     setItemsLoading(true);
@@ -204,6 +233,68 @@ function App() {
     if (input) input.value = "";
   };
 
+  const openItemModal = (item) => {
+    setSelectedItem(item);
+    setEditRecoveryStatus(
+      RECOVERY_STATUSES.includes(item.recoveryStatus)
+        ? item.recoveryStatus
+        : DEFAULT_RECOVERY_STATUS
+    );
+    setEditRecoveryLocation(item.recoveryLocation || "");
+    setUpdateError("");
+    setUpdateSuccess("");
+  };
+
+  const closeItemModal = () => {
+    setSelectedItem(null);
+    setUpdateError("");
+    setUpdateSuccess("");
+  };
+
+  const handleStatusUpdate = async (event) => {
+    event.preventDefault();
+    if (!selectedItem?.id) return;
+
+    setUpdateLoading(true);
+    setUpdateError("");
+    setUpdateSuccess("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/items/${selectedItem.id}/status`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          recoveryStatus: editRecoveryStatus,
+          recoveryLocation: editRecoveryLocation.trim(),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Failed to update recovery status.");
+      }
+
+      const updatedItem = data.item;
+      setSelectedItem((prev) => (prev ? { ...prev, ...updatedItem } : updatedItem));
+      setEditRecoveryStatus(updatedItem.recoveryStatus || DEFAULT_RECOVERY_STATUS);
+      setEditRecoveryLocation(updatedItem.recoveryLocation || "");
+      setItems((prev) =>
+        prev.map((entry) => (entry.id === updatedItem.id ? { ...entry, ...updatedItem } : entry))
+      );
+      setMatches((prev) =>
+        prev.map((entry) => (entry.id === updatedItem.id ? { ...entry, ...updatedItem } : entry))
+      );
+      setUpdateSuccess(data.message || "Recovery status updated.");
+    } catch (error) {
+      setUpdateError(error.message || "Unable to update recovery status.");
+    } finally {
+      setUpdateLoading(false);
+    }
+  };
+
   const handleReportSubmit = async (event) => {
     event.preventDefault();
     setReportError("");
@@ -214,9 +305,10 @@ function App() {
       !foundCategory.trim() ||
       !foundDescription.trim() ||
       !foundLocation.trim() ||
-      !foundDate
+      !foundDate ||
+      !finderName.trim()
     ) {
-      setReportError("Please fill in all required item details.");
+      setReportError("Please fill in all required item and finder details.");
       return;
     }
 
@@ -239,6 +331,10 @@ function App() {
           description: foundDescription.trim(),
           location: foundLocation.trim(),
           date: foundDate,
+          recoveryStatus: foundRecoveryStatus,
+          recoveryLocation: foundRecoveryLocation.trim(),
+          finderName: finderName.trim(),
+          finderContact: finderContact.trim(),
           imageData: foundImage.data,
           mimeType: foundImage.mimeType,
         }),
@@ -255,6 +351,10 @@ function App() {
       setFoundDescription("");
       setFoundLocation("");
       setFoundDate(getTodayDateString());
+      setFoundRecoveryStatus(DEFAULT_RECOVERY_STATUS);
+      setFoundRecoveryLocation("");
+      setFinderName("");
+      setFinderContact("");
       clearFoundImage();
       setActiveTab("All Items");
       setReportSuccess(data.message || "Found item reported and saved successfully.");
@@ -480,9 +580,16 @@ function App() {
                       </div>
                       <h3>{item.name}</h3>
                       <p>{item.description}</p>
-                      <div className="item-location">⌖ {item.location}</div>
+                      <div className="item-location">⌖ Found at {item.location}</div>
+                      <div className="recovery-badge">
+                        <span className="recovery-dot">●</span>{" "}
+                        <span>{item.recoveryStatus || DEFAULT_RECOVERY_STATUS}</span>
+                        {item.recoveryLocation && (
+                          <span className="recovery-room"> · {item.recoveryLocation}</span>
+                        )}
+                      </div>
                       <div className="match-reason">{item.reason}</div>
-                      <button onClick={() => setSelectedItem(item)}>View details →</button>
+                      <button onClick={() => openItemModal(item)}>View details →</button>
                     </div>
                   ))}
                 </div>
@@ -550,6 +657,63 @@ function App() {
                   value={foundDate}
                   onChange={(e) => setFoundDate(e.target.value)}
                   required
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="found-recovery-status">Recovery Status *</label>
+                <select
+                  id="found-recovery-status"
+                  value={foundRecoveryStatus}
+                  onChange={(e) => setFoundRecoveryStatus(e.target.value)}
+                  required
+                >
+                  {RECOVERY_STATUSES.map((statusOption) => (
+                    <option key={statusOption} value={statusOption}>
+                      {statusOption}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="found-recovery-location">
+                  Location / Room Number (Optional)
+                </label>
+                <input
+                  id="found-recovery-location"
+                  type="text"
+                  maxLength={150}
+                  value={foundRecoveryLocation}
+                  onChange={(e) => setFoundRecoveryLocation(e.target.value)}
+                  placeholder="e.g. Room 204, Main Gate Desk"
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="finder-name">Finder Name *</label>
+                <input
+                  id="finder-name"
+                  type="text"
+                  maxLength={100}
+                  value={finderName}
+                  onChange={(e) => setFinderName(e.target.value)}
+                  placeholder="e.g. Aarav Sharma"
+                  required
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="finder-contact">
+                  Finder Contact Number (Optional, kept private)
+                </label>
+                <input
+                  id="finder-contact"
+                  type="tel"
+                  maxLength={40}
+                  value={finderContact}
+                  onChange={(e) => setFinderContact(e.target.value)}
+                  placeholder="e.g. +91 98765 43210"
                 />
               </div>
             </div>
@@ -667,7 +831,14 @@ function App() {
                     ⌖ {item.location}
                     {item.date ? ` · ${item.date}` : ""}
                   </div>
-                  <button onClick={() => setSelectedItem(item)}>View details →</button>
+                  <div className="recovery-badge">
+                    <span className="recovery-dot">●</span>{" "}
+                    <span>{item.recoveryStatus || DEFAULT_RECOVERY_STATUS}</span>
+                    {item.recoveryLocation && (
+                      <span className="recovery-room"> · {item.recoveryLocation}</span>
+                    )}
+                  </div>
+                  <button onClick={() => openItemModal(item)}>View details →</button>
                 </div>
               ))}
             </div>
@@ -675,9 +846,9 @@ function App() {
         </section>
 
         {selectedItem && (
-          <div className="modal-overlay" onClick={() => setSelectedItem(null)}>
+          <div className="modal-overlay" onClick={closeItemModal}>
             <div className="modal" onClick={(e) => e.stopPropagation()}>
-              <button className="close-button" onClick={() => setSelectedItem(null)}>
+              <button className="close-button" onClick={closeItemModal}>
                 ✕
               </button>
               <span className="eyebrow">ITEM DETAILS</span>
@@ -696,11 +867,28 @@ function App() {
                 <strong>Category:</strong> {selectedItem.category}
               </p>
               <p>
-                <strong>Location:</strong> {selectedItem.location}
+                <strong>Found Location:</strong> {selectedItem.location}
               </p>
               <p>
-                <strong>Date:</strong> {selectedItem.date}
+                <strong>Date Found:</strong> {selectedItem.date}
               </p>
+              <p>
+                <strong>Finder Name:</strong> {selectedItem.finderName || "Not provided"}
+              </p>
+              <div className="modal-recovery-box">
+                <p>
+                  <strong>Current Recovery Status:</strong>{" "}
+                  {selectedItem.recoveryStatus || DEFAULT_RECOVERY_STATUS}
+                </p>
+                <p>
+                  <strong>Custody Location / Room:</strong>{" "}
+                  {selectedItem.recoveryLocation || "Not specified"}
+                </p>
+                <p>
+                  <strong>Last Updated:</strong>{" "}
+                  {formatTimestamp(selectedItem.lastUpdated || selectedItem.createdAt)}
+                </p>
+              </div>
               {selectedItem.score !== undefined && (
                 <p>
                   <strong>AI Estimated Match:</strong> ~{selectedItem.score}% (estimate only, not
@@ -708,6 +896,52 @@ function App() {
                 </p>
               )}
               {selectedItem.reason && <p>{selectedItem.reason}</p>}
+
+              <form className="modal-update-form" onSubmit={handleStatusUpdate}>
+                <h3>Update Recovery Status</h3>
+                <div className="form-field">
+                  <label htmlFor="modal-recovery-status">Recovery Status</label>
+                  <select
+                    id="modal-recovery-status"
+                    value={editRecoveryStatus}
+                    onChange={(e) => setEditRecoveryStatus(e.target.value)}
+                  >
+                    {RECOVERY_STATUSES.map((statusOption) => (
+                      <option key={statusOption} value={statusOption}>
+                        {statusOption}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="modal-recovery-location">
+                    Location / Room Number (Optional)
+                  </label>
+                  <input
+                    id="modal-recovery-location"
+                    type="text"
+                    maxLength={150}
+                    value={editRecoveryLocation}
+                    onChange={(e) => setEditRecoveryLocation(e.target.value)}
+                    placeholder="e.g. Room 204, Security Desk"
+                  />
+                </div>
+
+                {updateError && <div className="feedback-banner error-banner">{updateError}</div>}
+                {updateSuccess && (
+                  <div className="feedback-banner success-banner">{updateSuccess}</div>
+                )}
+
+                <button
+                  type="submit"
+                  className="primary-button modal-save-btn"
+                  disabled={updateLoading}
+                >
+                  {updateLoading ? "Saving Update..." : "Save Recovery Status"}
+                </button>
+              </form>
+
               <p className="modal-note">
                 Contact the campus lost-and-found desk to verify ownership and arrange collection.
               </p>
